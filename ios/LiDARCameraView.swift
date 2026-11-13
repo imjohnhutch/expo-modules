@@ -12,7 +12,7 @@ class LiDARCameraView: ExpoView {
     private var panStartPoint: CGPoint = .zero
     private var isShowingDepthOverlay = false
     private var currentOverlayOpacity: CGFloat = 0.5
-    private var currentWorldAlignment: ARConfiguration.WorldAlignment = .camera
+    private var currentWorldAlignment: ARConfiguration.WorldAlignment = .gravity
 
     let onRegionSelected = EventDispatcher()
 
@@ -38,7 +38,10 @@ class LiDARCameraView: ExpoView {
     // MARK: - Setup
 
     deinit {
-        // Unregister so the module knows the view's session is gone
+        // Stop ARKit promptly when the view unmounts (e.g. tab switch) so
+        // LiDAR + scene reconstruction don't keep draining battery while we
+        // wait for ARC to release the ARSession.
+        arView?.session.pause()
         if SharedARSession.shared.viewSession === arView?.session {
             SharedARSession.shared.viewSession = nil
         }
@@ -52,11 +55,17 @@ class LiDARCameraView: ExpoView {
         arView = view
 
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            // Put the audio session into a mixing-friendly category before AR
+            // capture activates it, so the user's background audio (e.g. an
+            // audiobook) keeps playing while scanning.
+            LiDARAudioSession.configureForNonInterruptingCapture()
             view.session.run(buildConfig())
             view.session.delegate = self
 
-            // Share this session so the module can capture frames without
-            // creating a competing session that freezes the preview.
+            // Share this session so the module's captureDepthFrame reads
+            // from the same ARSession that drives the preview. Avoids the
+            // two-sessions-fighting-for-the-camera bug that froze the
+            // preview during our last diagnostic round.
             SharedARSession.shared.viewSession = view.session
         }
     }

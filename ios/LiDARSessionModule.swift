@@ -57,6 +57,10 @@ public class LiDARSessionModule: Module {
             self.arSession = session
             self.sessionDelegate = delegate
 
+            // Put the audio session into a mixing-friendly category before AR
+            // capture activates it, so the user's background audio (e.g. an
+            // audiobook) keeps playing while scanning.
+            LiDARAudioSession.configureForNonInterruptingCapture()
             session.run(config, options: [.resetTracking, .removeExistingAnchors])
         }
 
@@ -91,10 +95,19 @@ public class LiDARSessionModule: Module {
             let colorImage = frame.capturedImage
             let intrinsics = frame.camera.intrinsics
 
+            let depthW = CVPixelBufferGetWidth(depthMap)
+            let depthH = CVPixelBufferGetHeight(depthMap)
+
             let colorPath = ImageUtils.savePixelBufferAsJPEG(colorImage, prefix: "color")
             let depthPath = ImageUtils.saveDepthMapAsData(depthMap, prefix: "depth")
+            let colorMapPath = ImageUtils.saveColorMapAsData(
+                colorImage,
+                depthWidth: depthW,
+                depthHeight: depthH,
+                prefix: "rgb"
+            )
 
-            guard let cPath = colorPath, let dPath = depthPath else { return nil }
+            guard let cPath = colorPath, let dPath = depthPath, let mPath = colorMapPath else { return nil }
 
             // Camera pose: 4x4 column-major transform (world space)
             let t = frame.camera.transform
@@ -105,17 +118,46 @@ public class LiDARSessionModule: Module {
                 t.columns.3.x, t.columns.3.y, t.columns.3.z, t.columns.3.w
             ]
 
+            // ARKit's intrinsics are calibrated for the color image
+            // resolution, but the consumer projects pixels in depth-buffer
+            // space. Scale into depth-pixel space — same pattern as
+            // DepthMeasurer.measure. Without this, devices where color and
+            // depth aspect ratios differ produce per-axis stretch.
+            let imageRes = frame.camera.imageResolution
+            let scaleX = Float(depthW) / Float(imageRes.width)
+            let scaleY = Float(depthH) / Float(imageRes.height)
+            let fx = intrinsics.columns.0.x * scaleX
+            let fy = intrinsics.columns.1.y * scaleY
+            let cx = intrinsics.columns.2.x * scaleX
+            let cy = intrinsics.columns.2.y * scaleY
+
+            // Surface tracking state so the JS side can see whether ARKit
+            // is actually delivering pose updates ("normal") or stuck in
+            // .notAvailable / .limited(...).
+            let trackingState: String
+            switch frame.camera.trackingState {
+            case .normal:
+                trackingState = "normal"
+            case .notAvailable:
+                trackingState = "notAvailable"
+            case .limited(let reason):
+                switch reason {
+                case .initializing: trackingState = "limited:initializing"
+                case .excessiveMotion: trackingState = "limited:excessiveMotion"
+                case .insufficientFeatures: trackingState = "limited:insufficientFeatures"
+                case .relocalizing: trackingState = "limited:relocalizing"
+                @unknown default: trackingState = "limited:unknown"
+                }
+            }
+
             return [
                 "colorImagePath": cPath,
                 "depthMapPath": dPath,
-                "intrinsics": [
-                    intrinsics.columns.0.x,
-                    intrinsics.columns.1.y,
-                    intrinsics.columns.2.x,
-                    intrinsics.columns.2.y
-                ],
+                "colorMapPath": mPath,
+                "intrinsics": [fx, fy, cx, cy],
                 "pose": pose,
-                "timestamp": frame.timestamp
+                "timestamp": frame.timestamp,
+                "trackingState": trackingState
             ]
         }
 
