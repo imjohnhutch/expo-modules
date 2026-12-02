@@ -12,6 +12,7 @@ class LiDARCameraView: ExpoView {
     private var panStartPoint: CGPoint = .zero
     private var isShowingDepthOverlay = false
     private var currentOverlayOpacity: CGFloat = 0.5
+    private var currentWorldAlignment: ARConfiguration.WorldAlignment = .gravity
 
     let onRegionSelected = EventDispatcher()
 
@@ -36,6 +37,16 @@ class LiDARCameraView: ExpoView {
 
     // MARK: - Setup
 
+    deinit {
+        // Stop ARKit promptly when the view unmounts (e.g. tab switch) so
+        // LiDAR + scene reconstruction don't keep draining battery while we
+        // wait for ARC to release the ARSession.
+        arView?.session.pause()
+        if SharedARSession.shared.viewSession === arView?.session {
+            SharedARSession.shared.viewSession = nil
+        }
+    }
+
     private func setupARView() {
         let view = ARView(frame: bounds)
         view.automaticallyConfigureSession = false
@@ -44,14 +55,29 @@ class LiDARCameraView: ExpoView {
         arView = view
 
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
-            let config = ARWorldTrackingConfiguration()
-            config.frameSemantics = [.sceneDepth, .smoothedSceneDepth]
-            if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
-                config.sceneReconstruction = .meshWithClassification
-            }
-            view.session.run(config)
+            // Put the audio session into a mixing-friendly category before AR
+            // capture activates it, so the user's background audio (e.g. an
+            // audiobook) keeps playing while scanning.
+            LiDARAudioSession.configureForNonInterruptingCapture()
+            view.session.run(buildConfig())
             view.session.delegate = self
+
+            // Share this session so the module's captureDepthFrame reads
+            // from the same ARSession that drives the preview. Avoids the
+            // two-sessions-fighting-for-the-camera bug that froze the
+            // preview during our last diagnostic round.
+            SharedARSession.shared.viewSession = view.session
         }
+    }
+
+    private func buildConfig() -> ARWorldTrackingConfiguration {
+        let config = ARWorldTrackingConfiguration()
+        config.frameSemantics = [.sceneDepth, .smoothedSceneDepth]
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
+            config.sceneReconstruction = .meshWithClassification
+        }
+        config.worldAlignment = currentWorldAlignment
+        return config
     }
 
     private func setupDepthOverlay() {
@@ -89,6 +115,18 @@ class LiDARCameraView: ExpoView {
         currentOverlayOpacity = opacity
         if isShowingDepthOverlay {
             depthOverlayView?.alpha = opacity
+        }
+    }
+
+    /// Set the AR world alignment ("camera" or "gravity"). If different from
+    /// the current value, the running session is reset with the new config.
+    func setWorldAlignment(_ value: String) {
+        let alignment: ARConfiguration.WorldAlignment =
+            value.lowercased() == "gravity" ? .gravity : .camera
+        guard alignment != currentWorldAlignment else { return }
+        currentWorldAlignment = alignment
+        if let session = arView?.session {
+            session.run(buildConfig(), options: [.resetTracking, .removeExistingAnchors])
         }
     }
 
